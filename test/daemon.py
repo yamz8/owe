@@ -113,6 +113,10 @@ while True:
             state.update(has_transition=True, transition_busy=False, transition_done=False)
             transition_end = time.monotonic() + 0.3
         elif command == "status":
+            # Playback that fails long after it started.
+            if (root / "lose-video").exists():
+                (root / "lose-video").unlink()
+                state.update(ready=False, error="decode failed")
             if showing and not (root / "no-swap").exists():
                 state["presented"] += 1
             if intro_end and time.monotonic() >= intro_end:
@@ -349,9 +353,47 @@ def main():
                     time.sleep(0.1)
                 check(resumed, "the theme loop resumes after the intro")
 
-                # A refresh while the loop plays rebuilds the source from the
-                # still, and the loop comes back.
+                # The theme-set hook's refresh leaves a loop alone that already
+                # plays, unless a theme put another file at the same path.
+                def road_loads():
+                    return sum(1 for line in commands_path.read_text().splitlines()
+                               if json.loads(line).get("cmd") == "load" and
+                               json.loads(line).get("path", "").endswith("loops/road.mp4"))
+
+                def loop_ready(loads):
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        status = call(daemon_socket, "status")
+                        if (road_loads() == loads and status["media_ready"] and status["engine"] == "renderer" and
+                                status["loaded_path"].endswith("loops/road.mp4")):
+                            return True
+                        time.sleep(0.05)
+                    return False
+                loads = road_loads()
+                check(loop_ready(loads), "the theme loop plays")
                 check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh during a loop")
+                check(call(daemon_socket, "status")["source_path"].endswith("loops/road.mp4"),
+                      "a refresh keeps an unchanged loop playing")
+                for name in ("road.png", "loops/road.mp4"):
+                    (root / "backgrounds/new").write_bytes(b"test")
+                    (root / "backgrounds/new").rename(root / "backgrounds" / name)
+                    check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh")
+                    loads += 1
+                    check(loop_ready(loads), f"a refresh reloads the loop after {name} was replaced",
+                          f"{road_loads()} loads, expected {loads}")
+
+                (root / "lose-video").touch()
+                check(call(daemon_socket, "refresh")["status"] == "ok", "the daemon accepts a refresh")
+                loads += 1
+                check(loop_ready(loads), "a refresh reloads a loop whose playback failed after it started",
+                      f"{road_loads()} loads, expected {loads}")
+
+                # owe refresh always rebuilds the source from the still, and
+                # the loop comes back.
+                result = subprocess.run(cli + ["refresh"], env=env, capture_output=True, text=True, timeout=5)
+                check(result.returncode == 0, "owe refresh succeeds during a loop", result.stderr)
+                check(not call(daemon_socket, "status")["source_path"].endswith("loops/road.mp4"),
+                      "owe refresh rebuilds the source from the still")
                 status = call(daemon_socket, "status")
                 check(status["source_path"], "a refresh during a loop keeps a source", json.dumps(status))
                 resumed = False

@@ -1800,6 +1800,55 @@ static void on_renderer_replaced(void) {
     owed_app_apply_policy();
 }
 
+/* A file that is gone gets a zero id, which matches nothing. */
+static owed_file_id_t file_id(const char *path) {
+    struct stat st;
+    owed_file_id_t id = {0};
+    if (stat(path, &st) == 0) {
+        id = (owed_file_id_t){.dev = st.st_dev, .ino = st.st_ino, .size = st.st_size, .mtime = st.st_mtim};
+    }
+    return id;
+}
+
+static bool file_is(const char *path, const owed_file_id_t *id) {
+    owed_file_id_t now = file_id(path);
+    return now.ino != 0 && now.dev == id->dev && now.ino == id->ino && now.size == id->size &&
+           now.mtime.tv_sec == id->mtime.tv_sec && now.mtime.tv_nsec == id->mtime.tv_nsec;
+}
+
+/* The daemon stops asking once a video is ready, but its playback can still
+ * fail later in a renderer that stays up. */
+static bool renderer_still_plays(void) {
+    char reply[OWE_IPC_MAX_LINE];
+    bool ready = false, error = false;
+    if (owed_supervisor_send(g_app.supervisor, "{\"cmd\":\"status\"}", reply, sizeof(reply)) != 0) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(reply, strlen(reply), 0);
+    bool valid = render_status_doc(doc, &ready, &error, NULL, NULL, NULL, NULL);
+    yyjson_doc_free(doc);
+    return valid && ready && !error;
+}
+
+/* Whether the renderer already plays what the background link names, from
+ * files that have not been replaced since. Anything short of that, such as a
+ * load that failed or a still, is left for a refresh to rebuild. */
+bool owed_app_background_is_current(const char *resolved_path) {
+    owed_app_t *app = &g_app;
+    if (app->intro_active || *app->fail_path || *app->poster_fail_path ||
+        strcmp(app->source_kind, "still") == 0 ||
+        strcmp(*app->loop_still ? app->loop_still : app->source_path, resolved_path) != 0 ||
+        !file_is(resolved_path, &app->link_id) || !file_is(app->source_path, &app->source_id)) {
+        return false;
+    }
+    /* Starting a downscale over would only make the video wait longer. */
+    if (app->job) {
+        return app->job_kind == OWE_JOB_VIDEO;
+    }
+    return app->engine == OWE_ENGINE_RENDERER && app->media_ready &&
+           owed_render_is_alive(app->supervisor) && renderer_still_plays();
+}
+
 void owed_app_on_background_changed(const char *resolved_path) {
     owed_app_t *app = &g_app;
     owe_media_kind_t kind;
@@ -1827,6 +1876,7 @@ void owed_app_on_background_changed(const char *resolved_path) {
         app->loop_path[0] = '\0';
     }
     app->loop_at_ms = monotonic_ms() + THEME_LOOP_DELAY_MS;
+    app->link_id = file_id(resolved_path);
     set_source(resolved_path, kind);
 }
 
@@ -1860,6 +1910,7 @@ static void set_source(const char *path, owe_media_kind_t kind) {
     app->renderer_retry_at_ms = 0;
     snprintf(app->source_path, sizeof(app->source_path), "%s", path);
     snprintf(app->source_kind, sizeof(app->source_kind), "%s", owe_kind_to_string(kind));
+    app->source_id = file_id(path);
     app->fail_path[0] = '\0';
     /* Crashes on an earlier selection, or on the file a refresh replaces, do
      * not use up the tries of this one. */
