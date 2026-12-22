@@ -378,6 +378,20 @@ static void test_video_downscale(void) {
     CHECK(owed_transcode_video_path(input, 18, 2560, 1600, p2, sizeof(p2)) == 0);
     CHECK(owed_transcode_video_path(input, 20, 1920, 1080, p3, sizeof(p3)) == 0);
     CHECK(strcmp(p1, p2) != 0 && strcmp(p1, p3) != 0 && strcmp(p2, p3) != 0);
+    /* A theme switch copies the same clip again, which must find the same
+     * entry. Another clip of the same size at that path must not. */
+    struct timespec old[2] = {{.tv_sec = 1000}, {.tv_sec = 1000}};
+    put("copy.mp4", "video-bytes");
+    path_for(input, sizeof(input), "copy.mp4");
+    CHECK(utimensat(AT_FDCWD, input, old, 0) == 0);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) == 0);
+    put("copy.mp4", "video-bytez");
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) == 0);
+    CHECK(strcmp(p1, p2) != 0);
+    unlink(input);
+    CHECK(owed_transcode_video_path(input, 18, 1920, 1080, p2, sizeof(p2)) != 0);
+    path_for(input, sizeof(input), "loop.mp4");
 
     /* Fake ffprobe stub in bin/ to test async video cancellation and failures
      * deterministically alongside fake-ffmpeg. */

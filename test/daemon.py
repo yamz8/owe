@@ -596,6 +596,19 @@ def main():
                       "cached video has cover-cropped even H.264 0-B-frame dimensions",
                       json.dumps(s0))
 
+                # Omarchy removes the old theme before it moves the link. The
+                # video on screen outlives its source without a failed load.
+                gone = big_mp4.rename(root / "gone.mp4")
+                failures = (root / "daemon.log").read_text().count("using original")
+                for command in ("pause", "resume"):
+                    check(call(daemon_socket, command)["status"] == "ok", f"{command} works without the source")
+                time.sleep(0.5)
+                st = call(daemon_socket, "status")
+                check(st["loaded_path"] == cached_loaded and st["media_ready"] and not st["failed_path"] and
+                      (root / "daemon.log").read_text().count("using original") == failures,
+                      "a removed source leaves its downscaled copy playing", json.dumps(st))
+                gone.rename(big_mp4)
+
                 # Raising the cap past the source resolution swaps back to the original.
                 cfg_path.write_text("[transcode]\nvideo_downscale = true\nvideo_crf = 18\n"
                                     "video_max_width = 1920\nvideo_max_height = 1080\n")
