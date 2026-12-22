@@ -65,6 +65,9 @@ static bool battery_poster_active(void) {
 
 static void set_source(const char *path, owe_media_kind_t kind);
 static void on_renderer_replaced(void);
+static bool theme_loop_allowed(const char *loop);
+static bool theme_loop_eligible(void);
+static bool theme_loop_file(const char *loop, char *buf, size_t len);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
 /* How long an intro held on its first frame waits to be asked to play. */
@@ -353,9 +356,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
     }
     if (*g_app.loop_path && !*g_app.loop_still && !g_app.intro_active &&
         !g_app.login_intro_until_ms && strcmp(g_app.source_kind, "still") == 0 &&
-        !(g_app.hypr && owed_hypr_animations_off(g_app.hypr)) &&
-        !owed_power_on_battery(g_app.power) &&
-        strcmp(g_app.loop_failed, g_app.loop_path) != 0) {
+        theme_loop_eligible()) {
         clamp_deadline(&timeout, now, g_app.loop_at_ms);
     }
     if (g_app.power && owed_power_fd_system(g_app.power) < 0) {
@@ -520,6 +521,7 @@ static void release_held_transition(void) {
 static void clear_prepared_intro(void) {
     if (g_app.intro_prepared) close(g_app.intro_prepared_fd);
     g_app.intro_prepared = false;
+    g_app.intro_prepared_loop[0] = '\0';
 }
 
 /* The shell draws the current still by itself as it starts, so a login whose
@@ -683,6 +685,7 @@ static void intro_finish(const char *error) {
     app->intro_handoff_paused = false;
     app->intro_phase_deadline_ms = 0;
     app->intro_path[0] = '\0';
+    app->intro_loop_path[0] = '\0';
     snprintf(app->intro_result, sizeof(app->intro_result), "%s", error ? "error" : "ok");
     answer_intro_shown(false);
     if (error) {
@@ -699,6 +702,76 @@ static void intro_finish(const char *error) {
         /* Preparation failed while the shell was still visible. */
         owed_supervisor_stop(app->supervisor);
     }
+}
+
+/* Hand off a finished intro straight to its matching theme loop on the active
+ * renderer without fading to the still or cycling the shell background. When
+ * already_loaded is true, the renderer chained the loop via EDL and is already
+ * playing it; otherwise the daemon loads the loop directly on the renderer. */
+static void intro_finish_to_loop(bool already_loaded) {
+    owed_app_t *app = &g_app;
+    char loop[4096];
+    char playing[4096];
+    bool eligible;
+    if (!app->intro_active) {
+        return;
+    }
+    copy_path(loop, sizeof(loop), app->loop_path);
+    eligible = theme_loop_file(loop, playing, sizeof(playing)) &&
+               (!*app->intro_loop_path || strcmp(app->intro_loop_path, playing) == 0);
+    clear_prepared_intro();
+    app->intro_active = 0;
+    app->intro_release_first = 0;
+    app->intro_hold = 0;
+    app->intro_hold_until_ms = 0;
+    app->intro_phase = OWE_INTRO_IDLE;
+    app->intro_deadline_ms = 0;
+    app->intro_handoff_retry_at_ms = 0;
+    app->intro_handoff_paused = false;
+    app->intro_phase_deadline_ms = 0;
+    app->intro_path[0] = '\0';
+    app->intro_loop_path[0] = '\0';
+    snprintf(app->intro_result, sizeof(app->intro_result), "ok");
+    answer_intro_shown(false);
+    OWE_INFO("intro finished");
+    if (!eligible || app->engine != OWE_ENGINE_RENDERER) {
+        if (already_loaded && owed_render_is_alive(app->supervisor)) {
+            owed_supervisor_pause(app->supervisor);
+        }
+        app->engine = OWE_ENGINE_NONE;
+        owed_app_apply_policy();
+        return;
+    }
+    copy_path(app->loop_still, sizeof(app->loop_still), app->source_path);
+    app->source_generation++;
+    app->shell_retry_at_ms = 0;
+    app->renderer_retry_at_ms = 0;
+    copy_path(app->source_path, sizeof(app->source_path), loop);
+    snprintf(app->source_kind, sizeof(app->source_kind), "video");
+    app->transition_from[0] = '\0';
+    app->transition_release_pending = false;
+    app->fail_path[0] = '\0';
+    app->poster_fail_path[0] = '\0';
+    if (already_loaded) {
+        copy_path(app->loaded_path, sizeof(app->loaded_path), playing);
+        snprintf(app->loaded_kind, sizeof(app->loaded_kind), "video");
+        copy_path(app->last_good_path, sizeof(app->last_good_path), playing);
+        snprintf(app->last_good_kind, sizeof(app->last_good_kind), "video");
+        app->media_pending = false;
+        app->media_ready = true;
+        app->render_paused = 0;
+        app->render_feeding = 0;
+    } else {
+        app->loaded_path[0] = '\0';
+        app->loaded_kind[0] = '\0';
+        app->media_pending = false;
+        app->media_ready = false;
+        app->render_paused = -1;
+        app->render_feeding = 0;
+    }
+    OWE_INFO("theme loop: %s", loop);
+    owed_policy_recompute(app->policy);
+    owed_app_apply_policy();
 }
 
 /* A renderer that has presented a frame keeps it on screen until it draws the
@@ -792,15 +865,16 @@ int owed_app_warm_renderer(void) {
     return warm_renderer(false);
 }
 
-static int prepare_intro(const char *path, bool startup) {
+static int prepare_intro_for(const char *path, bool startup, const char *loop_path) {
     struct stat st;
-    char reply[1024], fd_path[128], *quoted, *line = NULL;
+    char reply[1024], fd_path[128], *quoted, *next = NULL, *line = NULL;
+    const char *want_loop = loop_path ? loop_path : "";
     int fd, rc = -1;
     fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
     if (warm_renderer(startup) != 0) goto done;
-    if (prepared_intro_matches(path)) {
+    if (prepared_intro_matches(path) && strcmp(g_app.intro_prepared_loop, want_loop) == 0) {
         close(fd);
         return 0;
     }
@@ -808,7 +882,11 @@ static int prepare_intro(const char *path, bool startup) {
      * opened inode available until it has produced the first playback frame. */
     snprintf(fd_path, sizeof(fd_path), "/proc/%ld/fd/%d", (long)getpid(), fd);
     quoted = owe_json_quote(fd_path);
-    if (quoted && asprintf(&line, "{\"cmd\":\"load\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"path\":%s}", quoted) >= 0 &&
+    next = *want_loop ? owe_json_quote(want_loop) : NULL;
+    if (quoted && (!*want_loop || next) &&
+        asprintf(&line,
+                 "{\"cmd\":\"load\",\"kind\":\"video\",\"prepare\":true,\"mute\":true,\"path\":%s%s%s}",
+                 quoted, next ? ",\"next\":" : "", next ? next : "") >= 0 &&
         owed_supervisor_send(g_app.supervisor, line, reply, sizeof(reply)) == 0 && owe_json_ok(reply)) {
         clear_prepared_intro();
         g_app.intro_prepared = true;
@@ -818,16 +896,57 @@ static int prepare_intro(const char *path, bool startup) {
         g_app.intro_prepared_size = st.st_size;
         g_app.intro_prepared_mtime = st.st_mtim;
         g_app.intro_prepared_ctime = st.st_ctim;
+        copy_path(g_app.intro_prepared_loop, sizeof(g_app.intro_prepared_loop), want_loop);
+        if (!*want_loop || stat(want_loop, &g_app.intro_prepared_loop_stat) != 0) {
+            memset(&g_app.intro_prepared_loop_stat, 0, sizeof(g_app.intro_prepared_loop_stat));
+        }
         g_app.shell_stop_at_ms = 0;
         rc = 0;
     } else {
         clear_prepared_intro();
     }
     free(quoted);
+    free(next);
     free(line);
 done:
     if (rc != 0) close(fd);
     return rc;
+}
+
+/* A theme switch prepares its intro from the theme it is staging, while
+ * loop_path still belongs to the theme on screen. The intro's own loop sits
+ * beside it: intros/<name>.<ext> goes with loops/<name>.mp4. */
+static bool staged_loop_for(const char *intro, char *buf, size_t len) {
+    static const char dir[] = "/intros/";
+    const size_t dir_len = sizeof(dir) - 1;
+    const char *name = strrchr(intro, '/');
+    char still[4096];
+    if (!name || (size_t)(name + 1 - intro) < dir_len ||
+        memcmp(name + 1 - dir_len, dir, dir_len) != 0) return false;
+    if (snprintf(still, sizeof(still), "%.*s/%s", (int)(name + 1 - dir_len - intro), intro,
+                 name + 1) >= (int)sizeof(still) ||
+        owe_theme_loop_for(still, buf, len) != 0) buf[0] = '\0';
+    return true;
+}
+
+static int prepare_intro(const char *path, bool startup) {
+    char loop[4096] = "";
+    char file[4096];
+    if (!staged_loop_for(path, loop, sizeof(loop))) {
+        copy_path(loop, sizeof(loop), g_app.loop_path);
+    }
+    theme_loop_file(loop, file, sizeof(file));
+    return prepare_intro_for(path, startup, file);
+}
+
+/* The prepared loop under the name it has now: the theme switch renames the
+ * staged theme once its intro is prepared. */
+static bool prepared_loop_moved_to(const char *loop) {
+    const struct stat *saved = &g_app.intro_prepared_loop_stat;
+    struct stat st;
+    return *loop && *g_app.intro_prepared_loop && saved->st_ino && stat(loop, &st) == 0 &&
+           st.st_dev == saved->st_dev && st.st_ino == saved->st_ino && st.st_size == saved->st_size &&
+           st.st_mtim.tv_sec == saved->st_mtim.tv_sec && st.st_mtim.tv_nsec == saved->st_mtim.tv_nsec;
 }
 
 int owed_app_prepare_intro(const char *path) {
@@ -839,11 +958,14 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     char reply[8192] = "";
     char *quoted = NULL;
     char *from = NULL;
+    char *next = NULL;
     char *line = NULL;
     int rc;
     bool prepared;
     bool login;
     bool shell_has_still;
+    bool loop_moved;
+    char want_loop[4096];
     if (!path || !*path || !app->supervisor || app->intro_active) {
         return -1;
     }
@@ -875,7 +997,11 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
         (app->hypr && owed_hypr_any_fullscreen(app->hypr))) {
         return -1;
     }
-    prepared = !from_still && shell_has_still && prepared_intro_matches(path);
+    theme_loop_file(app->loop_path, want_loop, sizeof(want_loop));
+    loop_moved = !login && strcmp(app->intro_prepared_loop, want_loop) != 0 &&
+                 prepared_loop_moved_to(want_loop);
+    prepared = !from_still && shell_has_still && prepared_intro_matches(path) &&
+               (loop_moved || strcmp(app->intro_prepared_loop, want_loop) == 0);
     /* Starting on the first frame relies on a renderer surface that is still
      * unmapped. A renderer already on screen, such as one that kept the still
      * when the shell could not take it back, would clear that still to black
@@ -898,25 +1024,36 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
     if (prepared && login) {
         /* owed_app_poll_intro releases the shell first, then starts it. */
     } else if (prepared) {
-        line = strdup("{\"cmd\":\"intro-start\"}");
-        if (!line) goto fail;
+        next = loop_moved ? owe_json_quote(want_loop) : NULL;
+        if ((loop_moved && !next) ||
+            asprintf(&line, "{\"cmd\":\"intro-start\"%s%s}", next ? ",\"next\":" : "",
+                     next ? next : "") < 0) {
+            line = NULL;
+            goto fail;
+        }
+        free(next);
+        next = NULL;
     } else {
         quoted = owe_json_quote(path);
         from = owe_json_quote(app->source_path);
-        if (!quoted || !from) {
+        next = *want_loop ? owe_json_quote(want_loop) : NULL;
+        if (!quoted || !from || (*want_loop && !next)) {
             goto fail;
         }
         /* Starting on the first frame there is no outgoing still to prepare, so a new
          * renderer surface stays unmapped until the intro's first frame. */
         if (asprintf(&line, "{\"cmd\":\"load\",\"path\":%s,\"kind\":\"video\","
-                            "\"once\":true,\"mute\":true%s%s}", quoted,
-                     from_still ? ",\"from\":" : "", from_still ? from : "") < 0) {
+                            "\"once\":true,\"mute\":true%s%s%s%s}", quoted,
+                     from_still ? ",\"from\":" : "", from_still ? from : "",
+                     next ? ",\"next\":" : "", next ? next : "") < 0) {
             goto fail;
         }
         free(quoted);
         quoted = NULL;
         free(from);
         from = NULL;
+        free(next);
+        next = NULL;
     }
     if (!prepared) clear_prepared_intro();
     if (line) {
@@ -945,6 +1082,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
         app->intro_still_ino = known ? st.st_ino : 0;
     }
     snprintf(app->intro_path, sizeof(app->intro_path), "%s", path);
+    copy_path(app->intro_loop_path, sizeof(app->intro_loop_path), want_loop);
     snprintf(app->intro_result, sizeof(app->intro_result), "running");
     app->intro_deadline_ms = monotonic_ms() + 30000;
     app->intro_handoff_retry_at_ms = 0;
@@ -957,6 +1095,7 @@ fail:
     clear_prepared_intro();
     free(quoted);
     free(from);
+    free(next);
     free(line);
     if (app->engine != OWE_ENGINE_RENDERER && owed_render_is_alive(app->supervisor)) {
         owed_supervisor_stop(app->supervisor);
@@ -1166,12 +1305,38 @@ void owed_app_poll_intro(void) {
         return;
     }
     check_intro_shown(status_doc);
-    yyjson_doc_free(status_doc);
-    if (app->intro_phase == OWE_INTRO_PLAYING && eof) {
-        if (intro_begin_finish() != 0) {
-            intro_finish("intro finish transition failed");
+    {
+        yyjson_val *root = status_doc ? yyjson_doc_get_root(status_doc) : NULL;
+        bool renderer_intro = root && yyjson_get_bool(yyjson_obj_get(root, "intro"));
+        bool next_failed = root && yyjson_get_bool(yyjson_obj_get(root, "next_failed"));
+        bool chained_done = app->intro_phase == OWE_INTRO_PLAYING && !renderer_intro &&
+                            !app->intro_renderer_lost && *app->intro_loop_path && ready &&
+                            root &&
+                            yyjson_equals_str(yyjson_obj_get(root, "path"), app->intro_loop_path) &&
+                            yyjson_equals_str(yyjson_obj_get(root, "kind"), "video");
+        yyjson_doc_free(status_doc);
+        if (chained_done) {
+            intro_finish_to_loop(true);
+            return;
         }
-        return;
+        if (app->intro_phase == OWE_INTRO_PLAYING && eof) {
+            if (next_failed && *app->intro_loop_path) {
+                copy_path(app->loop_failed, sizeof(app->loop_failed), app->loop_path);
+                OWE_WARN("theme loop failed after intro, falling back to still: %s",
+                         app->intro_loop_path);
+                intro_finish(NULL);
+                return;
+            }
+            char file[4096];
+            if (theme_loop_file(app->loop_path, file, sizeof(file))) {
+                intro_finish_to_loop(false);
+                return;
+            }
+            if (intro_begin_finish() != 0) {
+                intro_finish("intro finish transition failed");
+            }
+            return;
+        }
     }
     if (app->intro_phase == OWE_INTRO_FINISHING) {
         if (transition_done) {
@@ -1426,6 +1591,36 @@ static void finish_media(const char *path, const char *kind) {
     apply_playback_state();
 }
 
+static bool theme_loop_allowed(const char *loop) {
+    owed_app_t *app = &g_app;
+    return *loop &&
+           !(app->hypr && owed_hypr_animations_off(app->hypr)) &&
+           !owed_power_on_battery(app->power) &&
+           strcmp(app->loop_failed, loop) != 0;
+}
+
+static bool theme_loop_eligible(void) {
+    return theme_loop_allowed(g_app.loop_path);
+}
+
+/* The file that plays for a loop: its downscaled copy, or the loop itself
+ * when it needs none. False when the loop may not play, or still has to be
+ * downscaled: its intro then ends on the still, which stays up meanwhile. */
+static bool theme_loop_file(const char *loop, char *buf, size_t len) {
+    int cap_w = 0, cap_h = 0;
+    buf[0] = '\0';
+    if (!theme_loop_allowed(loop)) return false;
+    video_target_cap(&cap_w, &cap_h);
+    if (cap_w > 0 && cap_h > 0 && !is_video_checked(loop, cap_w, cap_h)) {
+        if (owed_transcode_video_path(loop, g_app.config.video_crf, cap_w, cap_h, buf, len) == 0 &&
+            owed_transcode_file_ready(buf)) return true;
+        buf[0] = '\0';
+        return false;
+    }
+    copy_path(buf, len, loop);
+    return true;
+}
+
 /* A still with a theme loop beside it plays the loop in its place once it has
  * settled: after a short wait for an intro the shell may still ask for, and
  * never during one. The loop starts and ends on its still. It gives way to
@@ -1441,9 +1636,7 @@ static void process_theme_loop(void) {
     if (*app->loop_still && strcmp(app->fail_path, app->loop_path) == 0) {
         copy_path(app->loop_failed, sizeof(app->loop_failed), app->loop_path);
     }
-    want = !(app->hypr && owed_hypr_animations_off(app->hypr)) &&
-           !owed_power_on_battery(app->power) &&
-           strcmp(app->loop_failed, app->loop_path) != 0;
+    want = theme_loop_eligible();
     if (*app->loop_still) {
         if (!want) {
             char still[PATH_MAX];
@@ -2168,7 +2361,14 @@ int main(int argc, char **argv) {
          * keeps its own still until it asks for the intro. */
         if (startup_intro && *startup_intro && owe_kind_from_path(resolved) == OWE_KIND_STILL &&
             !(g_app.hypr && owed_hypr_animations_off(g_app.hypr))) {
-            if (prepare_intro(startup_intro, true) == 0) {
+            char startup_loop[4096] = "";
+            char startup_file[4096];
+            if (!owed_power_on_battery(g_app.power) &&
+                owe_theme_loop_for(resolved, startup_loop, sizeof(startup_loop)) != 0) {
+                startup_loop[0] = '\0';
+            }
+            theme_loop_file(startup_loop, startup_file, sizeof(startup_file));
+            if (prepare_intro_for(startup_intro, true, startup_file) == 0) {
                 g_app.login_intro_until_ms = monotonic_ms() + LOGIN_INTRO_WAIT_MS;
                 copy_path(g_app.login_intro_still, sizeof(g_app.login_intro_still), resolved);
                 OWE_INFO("login intro prepared, the shell keeps the still until it asks");
