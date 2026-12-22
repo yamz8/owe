@@ -813,6 +813,32 @@ int main(void) {
                owe_mpv_ready(app.mpv) && !owe_mpv_eof(app.mpv) && outputs[0].swaps > swaps,
                "a prepared chained intro hands off directly into its loop after intro-start");
 
+        /* A theme switch renames the loop between preparing and starting. The
+         * loop plays under its new name, in the later playlist item too. */
+        {
+            char moved_loop[sizeof(loop_clip) + 8], pos_arg[64];
+            command("{\"cmd\":\"park\"}");
+            command(line);
+            await_video();
+            snprintf(moved_loop, sizeof(moved_loop), "%s.moved", loop_clip);
+            CHECK(rename(loop_clip, moved_loop) == 0);
+            snprintf(line, sizeof(line), "{\"cmd\":\"intro-start\",\"next\":\"%s\"}", moved_loop);
+            command(line);
+            int64_t moved_deadline = now_ms() + 8000;
+            while ((app.intro || strcmp(app.current_path, moved_loop) != 0) && now_ms() < moved_deadline) tick();
+            bool followed = !app.intro && strcmp(app.current_path, moved_loop) == 0;
+            snprintf(pos_arg, sizeof(pos_arg), "%.3f",
+                     app.mpv->intro_length + app.mpv->copy_length * (app.mpv->repeats - 1) + 0.1);
+            const char *seek[] = {"seek", pos_arg, "absolute", NULL};
+            CHECK(mpv_command(app.mpv->handle, seek) >= 0);
+            moved_deadline = now_ms() + 8000;
+            while (!(app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && app.mpv->intro_length == 0.0) &&
+                   now_ms() < moved_deadline) tick();
+            verify(followed && app.mpv->playlist_pos == 1 && owe_mpv_ready(app.mpv) && !*app.mpv->error,
+                   "a loop renamed after its intro was prepared still follows it and repeats");
+            CHECK(rename(moved_loop, loop_clip) == 0);
+        }
+
         /* A chained loop whose container header is valid but whose video frames
          * are corrupt still lets the intro play, then reports EOF + next_failed. */
         FILE *in = fopen(loop_clip, "rb");

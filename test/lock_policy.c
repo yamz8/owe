@@ -1279,6 +1279,39 @@ int main(void) {
             unlink(tmp_intro);
         }
 
+        /* A theme switch prepares the intro of the theme it stages, whose own
+         * loop is chained, then renames the theme before the intro starts. */
+        {
+            char dir[] = "/tmp/owe-stage-loop-XXXXXX";
+            char mk[256], intro[96], loop[96], quoted[128], kept_loop[4096];
+            CHECK(mkdtemp(dir));
+            snprintf(mk, sizeof(mk), "mkdir -p %s/next/intros %s/next/loops && echo i >%s/next/intros/a.mp4 && "
+                     "echo l >%s/next/loops/a.mp4", dir, dir, dir, dir);
+            CHECK(system(mk) == 0);
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            renderer.down = false;
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            snprintf(intro, sizeof(intro), "%s/next/intros/a.mp4", dir);
+            snprintf(quoted, sizeof(quoted), "\"next\":\"%s/next/loops/a.mp4\"", dir);
+            CHECK(owed_app_prepare_intro(intro) == 0);
+            CHECK(strstr(supervisor_last, quoted) != NULL);
+            snprintf(mk, sizeof(mk), "mv %s/next %s/theme", dir, dir);
+            CHECK(system(mk) == 0);
+            snprintf(intro, sizeof(intro), "%s/theme/intros/a.mp4", dir);
+            snprintf(loop, sizeof(loop), "%s/theme/loops/a.mp4", dir);
+            snprintf(quoted, sizeof(quoted), "\"next\":\"%s\"", loop);
+            strcpy(kept_loop, g_app.loop_path);
+            strcpy(g_app.loop_path, loop);
+            CHECK(owed_app_start_intro(intro, false, false) == 0);
+            CHECK(strstr(supervisor_last, "\"cmd\":\"intro-start\"") && strstr(supervisor_last, quoted));
+            CHECK(strcmp(g_app.intro_loop_path, loop) == 0);
+            owed_app_stop_intro("intro cancelled");
+            strcpy(g_app.loop_path, kept_loop);
+            snprintf(mk, sizeof(mk), "rm -r %s", dir);
+            CHECK(system(mk) == 0);
+        }
+
         /* Case 7: Background change mid-intro cancels cleanly without stale loop handoff. */
         g_app.engine = OWE_ENGINE_SHELL;
         g_app.shell_enabled = 1;

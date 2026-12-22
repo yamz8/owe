@@ -689,6 +689,25 @@ int owe_mpv_load_chained(struct owe_mpv *m, const char *path, const char *next_l
     return 0;
 }
 
+/* The chained loop now has another name. The copies behind the intro are
+ * already open, but the pure loop after them opens by its name later. */
+void owe_mpv_move_next(struct owe_mpv *m, const char *next_loop) {
+    const char *clear[] = { "playlist-clear", NULL };
+    char *pure_loop;
+    int copies = 0;
+    if (!m || !m->intro_chained || strcmp(m->next_path, next_loop) == 0) return;
+    snprintf(m->next_path, sizeof(m->next_path), "%s", next_loop);
+    pure_loop = loop_edl(next_loop, &copies);
+    if (pure_loop) {
+        const char *append[] = { "loadfile", pure_loop, "append", NULL };
+        mpv_command(m->handle, clear);
+        if (mpv_command(m->handle, append) < 0) {
+            OWE_WARN("failed to append pure loop playlist entry");
+        }
+        free(pure_loop);
+    }
+}
+
 void owe_mpv_stop(struct owe_mpv *m) {
     const char *cmd[] = { "stop", NULL };
     if (!m) {
