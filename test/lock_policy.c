@@ -1513,6 +1513,22 @@ int main(void) {
             unlink(tmp_intro);
         }
 
+        /* [loops] mode decides whether the intro chains its loop: "on" does on
+         * battery too, "off" never does. */
+        for (int on = 0; on < 2; on++) {
+            g_app.engine = OWE_ENGINE_SHELL;
+            g_app.shell_enabled = 1;
+            renderer.down = true;
+            power.battery = on;
+            strcpy(g_app.config.loops_mode, on ? "on" : "off");
+            strcpy(supervisor_reply, "{\"status\":\"ok\"}");
+            CHECK(owed_app_start_intro("/theme/intros/1-orbit.mp4", false, false) == 0);
+            CHECK((strstr(supervisor_last, "\"next\":\"/theme/loops/1-orbit.mp4\"") != NULL) == on);
+            owed_app_stop_intro("intro cancelled");
+        }
+        power.battery = false;
+        strcpy(g_app.config.loops_mode, "auto");
+
         /* A loop too large for the outputs follows its intro as its downscaled
          * copy. Until that exists, the intro ends on the still. */
         g_app.config.video_downscale = true;

@@ -2365,8 +2365,7 @@ int main(int argc, char **argv) {
             !(g_app.hypr && owed_hypr_animations_off(g_app.hypr))) {
             char startup_loop[4096] = "";
             char startup_file[4096];
-            if (!owed_power_on_battery(g_app.power) &&
-                owe_theme_loop_for(resolved, startup_loop, sizeof(startup_loop)) != 0) {
+            if (owe_theme_loop_for(resolved, startup_loop, sizeof(startup_loop)) != 0) {
                 startup_loop[0] = '\0';
             }
             theme_loop_file(startup_loop, startup_file, sizeof(startup_file));
