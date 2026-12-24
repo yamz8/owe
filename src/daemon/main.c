@@ -41,8 +41,23 @@ owed_app_t *owed_app_get(void) {
     return &g_app;
 }
 
+static bool theme_loop_allowed(const owed_app_t *app, const char *loop) {
+    return *loop &&
+           owe_loops_should_play(&app->config,
+                                 app->hypr && owed_hypr_animations_off(app->hypr),
+                                 owed_power_on_battery(app->power)) &&
+           strcmp(app->loop_failed, loop) != 0;
+}
+
+static bool theme_loop_wanted(const owed_app_t *app) {
+    return theme_loop_allowed(app, app->loop_path);
+}
+
 static bool battery_poster_active(void) {
     owed_app_t *app = &g_app;
+    if (*app->loop_still && strcmp(app->config.loops_mode, "on") == 0) {
+        return false;
+    }
     return (app->config.battery_poster ||
             strcmp(app->config.battery_mode, "poster") == 0) &&
            app->power && owed_power_on_battery(app->power) &&
@@ -61,8 +76,6 @@ static bool battery_poster_active(void) {
 #define THEME_LOOP_DELAY_MS 1500
 
 static void set_source(const char *path, owe_media_kind_t kind);
-static bool theme_loop_allowed(const char *loop);
-static bool theme_loop_eligible(void);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
 /* How long an intro held on its first frame waits to be asked to play. */
@@ -277,7 +290,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
     }
     if (*g_app.loop_path && !*g_app.loop_still && !g_app.intro_active &&
         !g_app.login_intro_until_ms && strcmp(g_app.source_kind, "still") == 0 &&
-        theme_loop_eligible()) {
+        theme_loop_wanted(&g_app)) {
         clamp_deadline(&timeout, now, g_app.loop_at_ms);
     }
     if (g_app.power && owed_power_fd_system(g_app.power) < 0) {
@@ -631,7 +644,7 @@ static void intro_finish_to_loop(bool already_loaded) {
         return;
     }
     copy_path(loop, sizeof(loop), *app->intro_loop_path ? app->intro_loop_path : app->loop_path);
-    eligible = theme_loop_eligible() && strcmp(loop, app->loop_path) == 0;
+    eligible = theme_loop_wanted(&g_app) && strcmp(loop, app->loop_path) == 0;
     clear_prepared_intro();
     app->intro_active = 0;
     app->intro_release_first = 0;
@@ -847,7 +860,7 @@ static int prepare_intro(const char *path, bool startup) {
     if (!staged_loop_for(path, loop, sizeof(loop))) {
         copy_path(loop, sizeof(loop), g_app.loop_path);
     }
-    if (!theme_loop_allowed(loop)) loop[0] = '\0';
+    if (!theme_loop_allowed(&g_app, loop)) loop[0] = '\0';
     return prepare_intro_for(path, startup, loop);
 }
 
@@ -907,7 +920,7 @@ int owed_app_start_intro(const char *path, bool from_still, bool hold) {
         (app->hypr && owed_hypr_any_fullscreen(app->hypr))) {
         return -1;
     }
-    want_loop = theme_loop_eligible() ? app->loop_path : "";
+    want_loop = theme_loop_wanted(&g_app) ? app->loop_path : "";
     loop_moved = !login && strcmp(app->intro_prepared_loop, want_loop) != 0 &&
                  prepared_loop_moved_to(want_loop);
     prepared = !from_still && shell_has_still && prepared_intro_matches(path) &&
@@ -1237,7 +1250,7 @@ void owed_app_poll_intro(void) {
                 intro_finish(NULL);
                 return;
             }
-            if (theme_loop_eligible()) {
+            if (theme_loop_wanted(&g_app)) {
                 intro_finish_to_loop(false);
                 return;
             }
@@ -1456,24 +1469,13 @@ static void finish_media(const char *path, const char *kind) {
     apply_playback_state();
 }
 
-static bool theme_loop_allowed(const char *loop) {
-    owed_app_t *app = &g_app;
-    return *loop &&
-           !(app->hypr && owed_hypr_animations_off(app->hypr)) &&
-           !owed_power_on_battery(app->power) &&
-           strcmp(app->loop_failed, loop) != 0;
-}
-
-static bool theme_loop_eligible(void) {
-    return theme_loop_allowed(g_app.loop_path);
-}
-
 /* A still with a theme loop beside it plays the loop in its place once it has
  * settled: after a short wait for an intro the shell may still ask for, and
- * never during one. The loop starts and ends on its still. It gives way to
- * the still while animations are off, while on battery, since decoding it
- * costs several watts, or when it fails, and is not retried after a failure
- * until the background changes. */
+ * never during one. The loop starts and ends on its still. By default
+ * ([loops] mode = "auto") it gives way to the still while animations are off,
+ * while on battery, since decoding it costs several watts, or when it fails;
+ * mode = "on" keeps playing on battery, and mode = "off" keeps the still.
+ * A failed loop is not retried until the background changes. */
 static void process_theme_loop(void) {
     owed_app_t *app = &g_app;
     bool want;
@@ -1483,7 +1485,7 @@ static void process_theme_loop(void) {
     if (*app->loop_still && strcmp(app->fail_path, app->loop_path) == 0) {
         copy_path(app->loop_failed, sizeof(app->loop_failed), app->loop_path);
     }
-    want = theme_loop_eligible();
+    want = theme_loop_wanted(app);
     if (*app->loop_still) {
         if (!want) {
             char still[PATH_MAX];
@@ -1920,14 +1922,14 @@ int main(int argc, char **argv) {
     g_app.running = true;
     g_app.render_paused = -1;
     owe_config_defaults(&g_app.config);
-    if (owe_config_path(config_path, sizeof(config_path)) == 0) {
-        if (owe_config_load(&g_app.config, config_path) == 0) {
+    if (owe_config_load_default(&g_app.config) == 0) {
+        if (owe_config_path(config_path, sizeof(config_path)) == 0 && access(config_path, F_OK) == 0) {
             OWE_INFO("config loaded from %s", config_path);
-        } else if (errno == ENOENT) {
-            OWE_INFO("no config at %s, using defaults", config_path);
         } else {
-            OWE_WARN("Cannot load config at %s, using defaults", config_path);
+            OWE_INFO("no config at %s, using defaults", config_path);
         }
+    } else {
+        OWE_WARN("Cannot load config, using defaults");
     }
     g_app.supervisor = owed_supervisor_new(socket_path);
     g_app.policy = owed_policy_new();
@@ -1966,8 +1968,8 @@ int main(int argc, char **argv) {
         if (startup_intro && *startup_intro && owe_kind_from_path(resolved) == OWE_KIND_STILL &&
             !(g_app.hypr && owed_hypr_animations_off(g_app.hypr))) {
             char startup_loop[4096] = "";
-            if (!owed_power_on_battery(g_app.power) &&
-                owe_theme_loop_for(resolved, startup_loop, sizeof(startup_loop)) != 0) {
+            if (owe_theme_loop_for(resolved, startup_loop, sizeof(startup_loop)) != 0 ||
+                !theme_loop_allowed(&g_app, startup_loop)) {
                 startup_loop[0] = '\0';
             }
             if (prepare_intro_for(startup_intro, true, startup_loop) == 0) {
