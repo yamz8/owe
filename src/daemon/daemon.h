@@ -45,6 +45,7 @@ typedef struct owed_file_id {
     ino_t ino;
     off_t size;
     struct timespec mtime;
+    struct timespec ctime;
 } owed_file_id_t;
 
 typedef struct owed_app {
