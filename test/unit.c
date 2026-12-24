@@ -74,6 +74,7 @@ static void test_config_defaults(void) {
     CHECK(!cfg.pause_occupied_workspace, "default do not pause occupied");
     CHECK(!cfg.battery_poster, "default no battery poster");
     CHECK(strcmp(cfg.battery_mode, "play") == 0, "default battery mode");
+    CHECK(strcmp(cfg.loops_mode, "auto") == 0, "default loops mode");
     CHECK(cfg.gif_fps == 20, "default gif fps");
     CHECK(cfg.gif_crf == 20, "default gif crf");
     CHECK(cfg.video_downscale, "default video downscale enabled");
@@ -113,7 +114,7 @@ static void test_config_load(void) {
     f = fdopen(fd, "w");
     fprintf(f, "# comment\n[pause]\nfullscreen = false\noccupied_workspace = no\n"
                "battery_poster = false\nbattery_mode = \"pause\"\n"
-               "blocklist = [obs, steam]\n[transcode]\ngif_fps = 15\ngif_crf = 23\n"
+               "blocklist = [obs, steam]\n[loops]\nmode = \"on\"\n[transcode]\ngif_fps = 15\ngif_crf = 23\n"
                "video_downscale = false\nvideo_crf = 21\n"
                "video_max_width = 1920\nvideo_max_height = 1080\n"
                "[render]\nfade_ms = 100\n");
@@ -124,6 +125,7 @@ static void test_config_load(void) {
     CHECK(!cfg.pause_occupied_workspace, "parse occupied false");
     CHECK(!cfg.battery_poster, "parse battery poster false");
     CHECK(strcmp(cfg.battery_mode, "pause") == 0, "parse battery mode");
+    CHECK(strcmp(cfg.loops_mode, "on") == 0, "parse loops mode");
     CHECK(cfg.gif_fps == 15, "parse gif fps");
     CHECK(cfg.gif_crf == 23, "parse gif crf");
     CHECK(!cfg.video_downscale, "parse video downscale false");
@@ -153,6 +155,40 @@ static void test_config_load(void) {
     CHECK(cfg.video_crf == 0, "clamp video crf low");
     CHECK(cfg.video_max_width == 16384, "clamp video max width max");
     CHECK(cfg.video_max_height == 200, "clamp video max height min");
+    unlink(path);
+}
+
+static void test_loops_mode(void) {
+    char path[] = "/tmp/owe-loops-mode-XXXXXX";
+    int fd = mkstemp(path);
+    owe_config_t cfg;
+    FILE *f;
+    CHECK(fd >= 0, "mkstemp loops mode");
+    owe_config_defaults(&cfg);
+    CHECK(owe_loops_should_play(&cfg, false, false), "auto plays on AC");
+    CHECK(!owe_loops_should_play(&cfg, false, true), "auto pauses on battery");
+    CHECK(!owe_loops_should_play(&cfg, true, false), "auto respects animations off");
+
+    f = fdopen(fd, "w");
+    fprintf(f, "[loops]\nmode = \"on\"\n");
+    fclose(f);
+    CHECK(owe_config_load(&cfg, path) == 0, "loops mode on loads");
+    CHECK(owe_loops_should_play(&cfg, false, false), "on plays on AC");
+    CHECK(owe_loops_should_play(&cfg, false, true), "on plays on battery");
+    CHECK(!owe_loops_should_play(&cfg, true, true), "on respects animations off");
+
+    f = fopen(path, "w");
+    fprintf(f, "[loops]\nmode = \"off\"\n");
+    fclose(f);
+    CHECK(owe_config_load(&cfg, path) == 0, "loops mode off loads");
+    CHECK(!owe_loops_should_play(&cfg, false, false), "off stays on still on AC");
+    CHECK(!owe_loops_should_play(&cfg, false, true), "off stays on still on battery");
+
+    f = fopen(path, "w");
+    fprintf(f, "[loops]\nmode = \"bogus\"\n");
+    fclose(f);
+    CHECK(owe_config_load(&cfg, path) != 0, "invalid loops mode fails");
+    CHECK(strcmp(cfg.loops_mode, "off") == 0, "failed reload preserves loops mode");
     unlink(path);
 }
 
@@ -195,6 +231,7 @@ int main(void) {
     test_config_defaults();
     test_config_load();
     test_config_multiline();
+    test_loops_mode();
     test_theme_loop_for();
     test_shell_reply_accepted();
     if (failures == 0) {

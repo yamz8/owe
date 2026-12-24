@@ -41,8 +41,23 @@ owed_app_t *owed_app_get(void) {
     return &g_app;
 }
 
+static bool theme_loop_allowed(const owed_app_t *app, const char *loop) {
+    return *loop &&
+           owe_loops_should_play(&app->config,
+                                 app->hypr && owed_hypr_animations_off(app->hypr),
+                                 owed_power_on_battery(app->power)) &&
+           strcmp(app->loop_failed, loop) != 0;
+}
+
+static bool theme_loop_wanted(const owed_app_t *app) {
+    return theme_loop_allowed(app, app->loop_path);
+}
+
 static bool battery_poster_active(void) {
     owed_app_t *app = &g_app;
+    if (*app->loop_still && strcmp(app->config.loops_mode, "on") == 0) {
+        return false;
+    }
     return (app->config.battery_poster ||
             strcmp(app->config.battery_mode, "poster") == 0) &&
            app->power && owed_power_on_battery(app->power) &&
@@ -65,8 +80,6 @@ static bool battery_poster_active(void) {
 
 static void set_source(const char *path, owe_media_kind_t kind);
 static void on_renderer_replaced(void);
-static bool theme_loop_allowed(const char *loop);
-static bool theme_loop_eligible(void);
 static bool theme_loop_file(const char *loop, char *buf, size_t len);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
@@ -356,7 +369,7 @@ static int daemon_poll_timeout_ms(int64_t now, int64_t tick_ms, bool have_job,
     }
     if (*g_app.loop_path && !*g_app.loop_still && !g_app.intro_active &&
         !g_app.login_intro_until_ms && strcmp(g_app.source_kind, "still") == 0 &&
-        theme_loop_eligible()) {
+        theme_loop_wanted(&g_app)) {
         clamp_deadline(&timeout, now, g_app.loop_at_ms);
     }
     if (g_app.power && owed_power_fd_system(g_app.power) < 0) {
@@ -1591,25 +1604,13 @@ static void finish_media(const char *path, const char *kind) {
     apply_playback_state();
 }
 
-static bool theme_loop_allowed(const char *loop) {
-    owed_app_t *app = &g_app;
-    return *loop &&
-           !(app->hypr && owed_hypr_animations_off(app->hypr)) &&
-           !owed_power_on_battery(app->power) &&
-           strcmp(app->loop_failed, loop) != 0;
-}
-
-static bool theme_loop_eligible(void) {
-    return theme_loop_allowed(g_app.loop_path);
-}
-
 /* The file that plays for a loop: its downscaled copy, or the loop itself
  * when it needs none. False when the loop may not play, or still has to be
  * downscaled: its intro then ends on the still, which stays up meanwhile. */
 static bool theme_loop_file(const char *loop, char *buf, size_t len) {
     int cap_w = 0, cap_h = 0;
     buf[0] = '\0';
-    if (!theme_loop_allowed(loop)) return false;
+    if (!theme_loop_allowed(&g_app, loop)) return false;
     video_target_cap(&cap_w, &cap_h);
     if (cap_w > 0 && cap_h > 0 && !is_video_checked(loop, cap_w, cap_h)) {
         if (owed_transcode_video_path(loop, g_app.config.video_crf, cap_w, cap_h, buf, len) == 0 &&
@@ -1623,10 +1624,11 @@ static bool theme_loop_file(const char *loop, char *buf, size_t len) {
 
 /* A still with a theme loop beside it plays the loop in its place once it has
  * settled: after a short wait for an intro the shell may still ask for, and
- * never during one. The loop starts and ends on its still. It gives way to
- * the still while animations are off, while on battery, since decoding it
- * costs several watts, or when it fails, and is not retried after a failure
- * until the background changes. */
+ * never during one. The loop starts and ends on its still. By default
+ * ([loops] mode = "auto") it gives way to the still while animations are off,
+ * while on battery, since decoding it costs several watts, or when it fails;
+ * mode = "on" keeps playing on battery, and mode = "off" keeps the still.
+ * A failed loop is not retried until the background changes. */
 static void process_theme_loop(void) {
     owed_app_t *app = &g_app;
     bool want;
@@ -1636,7 +1638,7 @@ static void process_theme_loop(void) {
     if (*app->loop_still && strcmp(app->fail_path, app->loop_path) == 0) {
         copy_path(app->loop_failed, sizeof(app->loop_failed), app->loop_path);
     }
-    want = theme_loop_eligible();
+    want = theme_loop_wanted(app);
     if (*app->loop_still) {
         if (!want) {
             char still[PATH_MAX];
@@ -2316,14 +2318,14 @@ int main(int argc, char **argv) {
     g_app.running = true;
     g_app.render_paused = -1;
     owe_config_defaults(&g_app.config);
-    if (owe_config_path(config_path, sizeof(config_path)) == 0) {
-        if (owe_config_load(&g_app.config, config_path) == 0) {
+    if (owe_config_load_default(&g_app.config) == 0) {
+        if (owe_config_path(config_path, sizeof(config_path)) == 0 && access(config_path, F_OK) == 0) {
             OWE_INFO("config loaded from %s", config_path);
-        } else if (errno == ENOENT) {
-            OWE_INFO("no config at %s, using defaults", config_path);
         } else {
-            OWE_WARN("Cannot load config at %s, using defaults", config_path);
+            OWE_INFO("no config at %s, using defaults", config_path);
         }
+    } else {
+        OWE_WARN("Cannot load config, using defaults");
     }
     g_app.supervisor = owed_supervisor_new(socket_path);
     g_app.policy = owed_policy_new();
