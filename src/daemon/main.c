@@ -80,6 +80,7 @@ static bool battery_poster_active(void) {
 
 static void set_source(const char *path, owe_media_kind_t kind);
 static void on_renderer_replaced(void);
+static owed_file_id_t file_id(const char *path);
 static bool theme_loop_file(const char *loop, char *buf, size_t len);
 #define SHELL_START_RETRY_MS 1000
 #define SHELL_RESYNC_RETRY_MS 5000
@@ -761,6 +762,7 @@ static void intro_finish_to_loop(bool already_loaded) {
     app->renderer_retry_at_ms = 0;
     copy_path(app->source_path, sizeof(app->source_path), loop);
     snprintf(app->source_kind, sizeof(app->source_kind), "video");
+    app->source_id = file_id(loop);
     app->transition_from[0] = '\0';
     app->transition_release_pending = false;
     app->fail_path[0] = '\0';

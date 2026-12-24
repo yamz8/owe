@@ -1598,7 +1598,19 @@ int main(void) {
             CHECK(owed_app_start_intro(intro, false, false) == 0);
             CHECK(strstr(supervisor_last, "\"cmd\":\"intro-start\"") && strstr(supervisor_last, quoted));
             CHECK(strcmp(g_app.intro_loop_path, loop) == 0);
-            owed_app_stop_intro("intro cancelled");
+            snprintf(supervisor_reply, sizeof(supervisor_reply),
+                     "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":true,\"presented\":1}");
+            owed_app_poll_intro();
+            snprintf(supervisor_reply, sizeof(supervisor_reply),
+                     "{\"status\":\"ok\",\"ready\":true,\"error\":\"\",\"eof\":false,\"intro\":false,"
+                     "\"path\":\"%s\",\"kind\":\"video\",\"presented\":72}", loop);
+            owed_app_poll_intro();
+            CHECK(!owed_app_intro_active() && strcmp(g_app.source_path, loop) == 0);
+            /* The theme hook's refresh compares this to leave the loop playing. */
+            CHECK(file_is(g_app.source_path, &g_app.source_id));
+            g_app.loop_still[0] = '\0';
+            strcpy(g_app.source_path, "/theme/1-orbit.jpg");
+            strcpy(g_app.source_kind, "still");
             strcpy(g_app.loop_path, kept_loop);
             snprintf(mk, sizeof(mk), "rm -r %s", dir);
             CHECK(system(mk) == 0);
